@@ -1,0 +1,369 @@
+/* ============================== home stats / footer ============================== */
+function renderHomeStats(){
+  var el=document.getElementById('home-corpus-stats');
+  var ps=state.corpus.passages, nExt=ps.filter(function(p){return p.kind==='external';}).length;
+  el.innerHTML='<h3>Current grounding</h3>'+
+  '<dl class="kv"><dt>Knowledge base</dt><dd>'+ps.length+' passages across '+state.corpus.debates.length+' debates · corpus '+esc(state.corpus.version)+' ('+nExt+' external literature)</dd>'+
+  '<dt>Rubric</dt><dd>v'+esc(state.rubric.version)+' — '+state.rubric.criteria.length+' criteria</dd>'+
+  '<dt>Engine</dt><dd>'+ENGINE_VERSION+' — frozen, deterministic, no weight updates</dd></dl>'+
+  '<p class="muted small">The shipped passages are demo content. An instructor replaces them with real course-book excerpts in the Knowledge base tab — every counterpoint the tool can raise will then cite your own books.</p>'+
+  '<button class="btn btn-ghost btn-small" data-action="goto-tab" data-tab="knowledge" type="button">Open the knowledge base</button>';
+}
+function updateFooter(){
+  document.getElementById('footer-versions').innerHTML=
+  'Dialectica · engine <strong>'+ENGINE_VERSION+'</strong> (frozen — no weight updates, no learning from student work) · '+
+  'corpus '+esc(state.corpus.version)+' ('+state.corpus.passages.length+' passages) · rubric v'+esc(state.rubric.version)+' · '+
+  'consent '+esc(state.consent? (state.consent.granted?'granted':'declined'):'pending')+' · all data stays in this browser — zero network requests.';
+}
+
+/* ============================== consent / mode / tabs ============================== */
+function showConsentOverlay(){
+  var ov=document.getElementById('consent-overlay');
+  var chk=document.getElementById('consent-check'), agree=document.getElementById('consent-agree');
+  chk.checked=false; agree.disabled=true;
+  ov.classList.remove('hidden');
+}
+function consentAgree(){
+  var role=(document.querySelector('input[name="consent-role"]:checked')||{}).value||'student';
+  state.consent={ granted:true, role:role, version:CONSENT_VERSION, timestamp:nowISO() };
+  lsSet(LS.consent, state.consent);
+  state.instructor=(role==='instructor');
+  document.getElementById('consent-overlay').classList.add('hidden');
+  audit('consent_granted', null, 'role: '+role);
+  updateModeUI(); renderFlow(); updateFooter();
+  toast(role==='instructor'? 'Welcome. Instructor mode is on — rubric and knowledge base are editable.' : 'Consent recorded. Your work stays in this browser.');
+}
+function consentDecline(){
+  state.consent={ granted:false, role:null, version:CONSENT_VERSION, timestamp:nowISO() };
+  lsSet(LS.consent, state.consent);
+  document.getElementById('consent-overlay').classList.add('hidden');
+  audit('consent_declined', null, 'read-only mode');
+  updateModeUI(); renderFlow(); updateFooter();
+  toast('Read-only mode. You can change your mind any time.');
+}
+function wipeEverything(){
+  [LS.consent,LS.sessions,LS.rubric,LS.corpus,LS.audit,LS.library,LS.imported].forEach(function(k){ try{ localStorage.removeItem(k); }catch(e){} });
+  mem={};
+  audit; /* no-op: everything is being deleted, including the log — that is the point */
+  location.reload();
+}
+var pendingConfirm=null;
+function confirmModal(title, bodyHTML, okLabel, fn){
+  pendingConfirm=fn;
+  openModal('<h3>'+esc(title)+'</h3>'+bodyHTML+
+  '<div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap"><button class="btn btn-danger" data-action="confirm-ok" type="button">'+esc(okLabel)+'</button>'+
+  '<button class="btn btn-ghost" data-action="close-modal" type="button">Cancel</button></div>');
+}
+function wipeModal(){
+  openModal('<h3>Delete everything?</h3><p>This removes your consent record, every draft, every feedback report, every synthesis, the audit log, and any rubric or corpus edits — from this browser, permanently.</p>'+
+  '<label>Type DELETE to confirm</label><input type="text" id="wipe-input" autocomplete="off">'+
+  '<div style="display:flex;gap:10px;margin-top:16px"><button class="btn btn-danger" data-action="do-wipe" id="do-wipe-btn" disabled type="button">Delete all data</button>'+
+  '<button class="btn btn-ghost" data-action="close-modal" type="button">Cancel</button></div>');
+}
+var currentTab='home';
+function updateModeUI(){
+  var sb=document.getElementById('mode-student'), ib=document.getElementById('mode-instructor');
+  sb.classList.toggle('on',!state.instructor); ib.classList.toggle('on',state.instructor);
+  var db=document.querySelector('.tabbtn[data-tab="dashboard"]');
+  var pb=document.querySelector('.tabbtn[data-tab="publish"]');
+  var sy=document.querySelector('.tabbtn[data-tab="synthesis"]');
+  if(db) db.style.display=state.instructor?'':'none';
+  if(pb) pb.style.display=state.instructor?'':'none';
+  if(sy) sy.style.display=state.instructor?'':'none';
+}
+function setMode(instr){
+  state.instructor=!!instr;
+  updateModeUI();
+  if ((currentTab==='dashboard'||currentTab==='publish'||currentTab==='synthesis') && !state.instructor){ activateTab('policy'); }
+  else { activateTab(currentTab); }
+  toast(instr? 'Instructor mode — editing and dashboard unlocked on this device.' : 'Student mode.');
+}
+function activateTab(name){
+  if ((name==='dashboard'||name==='publish'||name==='synthesis') && !state.instructor) name='policy';
+  currentTab=name;
+  document.querySelectorAll('.tabbtn').forEach(function(b){
+    var on=b.getAttribute('data-tab')===name;
+    b.classList.toggle('active',on); b.setAttribute('aria-selected',on?'true':'false');
+  });
+  document.querySelectorAll('.tabpanel').forEach(function(p){ p.classList.toggle('active', p.id==='tab-'+name); });
+  if(name==='home') renderHomeStats();
+  else if(name==='rubric') renderRubric();
+  else if(name==='journal') renderJournal();
+  else if(name==='knowledge') renderKnowledge();
+  else if(name==='publish') renderPublish();
+  else if(name==='dashboard') renderDashboard();
+  else if(name==='synthesis') renderSynthesis();
+  else if(name==='policy') renderPolicy();
+  else if(name==='critique') renderFlow();
+  window.scrollTo(0,0);
+}
+
+/* ============================== event wiring ============================== */
+document.addEventListener('click', function(e){
+  var t=e.target.closest('[data-action]');
+  if(!t) return;
+  var a=t.getAttribute('data-action');
+  if(a==='close-modal-x'){ if(e.target===t) closeModal(); return; }
+  if(a==='goto-tab'){ activateTab(t.getAttribute('data-tab')); }
+  else if(a==='start-critique'){ activateTab('critique'); }
+  else if(a==='open-consent'){ showConsentOverlay(); }
+  else if(a==='close-modal'){ closeModal(); }
+  else if(a==='load-sample'){ flow.draft=SAMPLE_DRAFT; renderStep1(); }
+  else if(a==='analyze-draft'){
+    var dt=document.getElementById('draft-text'); if(!dt) return;
+    flow.draft=dt.value;
+    if (wordCount(flow.draft)<15){ toast('Give the parser a little more to work with — at least 15 words.'); return; }
+    flow.candidates=claimCandidates(flow.draft);
+    flow.draftProfile={ counters:findMarkerSentences(flow.draft,COUNTER_MARKERS),
+      synths:findMarkerSentences(flow.draft,SYNTH_MARKERS), citations:findCitations(flow.draft) };
+    flow.step=2; flow.maxStep=Math.max(flow.maxStep,2); renderFlow();
+  }
+  else if(a==='generate-feedback'){ generateFeedback(); }
+  else if(a==='flow-goto'){ flowGo(parseInt(t.getAttribute('data-step'),10)); }
+  else if(a==='flow-goto-advance'){ var st=parseInt(t.getAttribute('data-step'),10); flow.maxStep=Math.max(flow.maxStep,st); flowGo(st); }
+  else if(a==='refocus'){ refocus(t.getAttribute('data-debate')); }
+  else if(a==='save-synthesis'){ saveSynthesis(); }
+  else if(a==='save-reflection'){ saveReflection(false); }
+  else if(a==='skip-reflection'){ saveReflection(true); }
+  else if(a==='print-report'){ printReport(); }
+  else if(a==='export-session'){
+    var sid=t.getAttribute('data-id')|| (flow.session&&flow.session.id);
+    var s=null; state.sessions.forEach(function(x){ if(x.id===sid) s=x; });
+    if(s){ audit('session_exported', s.id); downloadJSON('dialectica-session-'+s.id+'.json', s); }
+  }
+  else if(a==='new-critique'){ startFlow(); renderFlow(); }
+  else if(a==='save-rubric'){ saveRubric(); }
+  else if(a==='add-criterion'){
+    state.rubric.criteria.push({id:uid('c'),name:'New dimension',weight:0,beginning:'',developing:'',proficient:'',advanced:''});
+    renderRubric();
+  }
+  else if(a==='delete-criterion'){
+    var cid=t.getAttribute('data-id');
+    confirmModal('Delete criterion?','<p>It will disappear from the rubric (a new version will be saved). There is no undo.</p>','Delete',function(){
+      state.rubric.criteria=state.rubric.criteria.filter(function(c){return c.id!==cid;});
+      state.rubric.version+=1; state.rubric.note='criterion deleted';
+      lsSet(LS.rubric,state.rubric); audit('rubric_edited',null,'criterion deleted');
+      renderRubric(); updateFooter();
+    });
+  }
+  else if(a==='export-rubric'){ downloadJSON('dialectica-rubric-v'+state.rubric.version+'.json', state.rubric); }
+  else if(a==='import-rubric'){
+    importJSONFile(function(o){
+      if(!o||!Array.isArray(o.criteria)||!o.criteria.length){ toast('That file does not look like a rubric export.'); return; }
+      o.version=(+o.version||0)+1; o.note='imported';
+      state.rubric=o; lsSet(LS.rubric,o); audit('rubric_imported',null,'v'+o.version);
+      renderRubric(); updateFooter(); toast('Rubric imported as v'+o.version+'.');
+    });
+  }
+  else if(a==='add-passage'){ passageForm(null); }
+  else if(a==='edit-passage'){ passageForm(getPassage(t.getAttribute('data-id'))); }
+  else if(a==='save-passage'){ savePassage(t.getAttribute('data-id')); }
+  else if(a==='delete-passage'){
+    var pid=t.getAttribute('data-id'); var p=getPassage(pid);
+    confirmModal('Delete passage?','<p><strong>'+esc(p?p.cite:'')+'</strong> will be removed from the knowledge base. A new corpus version will be saved.</p>','Delete',function(){
+      state.corpus.passages=state.corpus.passages.filter(function(x){return x.id!==pid;});
+      bumpCorpusVersion(); lsSet(LS.corpus,state.corpus); audit('passage_deleted',null,p?p.cite:pid);
+      renderKnowledge(); updateFooter();
+    });
+  }
+  else if(a==='add-debate'){ debateForm(null); }
+  else if(a==='edit-debate'){ debateForm(getDebate(t.getAttribute('data-id'))); }
+  else if(a==='save-debate'){ saveDebate(t.getAttribute('data-id')); }
+  else if(a==='delete-debate'){
+    var did=t.getAttribute('data-id'); var d=getDebate(did);
+    var refs=state.corpus.passages.filter(function(p){return p.debate===did;}).length;
+    if(refs){ toast('Re-assign or delete the '+refs+' passage(s) on this debate first.'); return; }
+    confirmModal('Delete debate?','<p><strong>'+esc(d?d.label:'')+'</strong> will be removed.</p>','Delete',function(){
+      state.corpus.debates=state.corpus.debates.filter(function(x){return x.id!==did;});
+      bumpCorpusVersion(); lsSet(LS.corpus,state.corpus); audit('debate_deleted',null,d?d.label:did);
+      renderKnowledge(); updateFooter();
+    });
+  }
+  else if(a==='export-corpus'){ downloadJSON('dialectica-corpus-'+state.corpus.version+'.json', state.corpus); }
+  else if(a==='import-corpus'){
+    importJSONFile(function(o){
+      if(!o||!Array.isArray(o.debates)||!Array.isArray(o.passages)){ toast('That file does not look like a corpus export (needs debates + passages).'); return; }
+      o.version=o.version||'imported-v1';
+      if(!o.title) o.title='Imported coursebook';
+      if(!Array.isArray(o.exercises)) o.exercises=[];
+      state.corpus=o; lsSet(LS.corpus,o); audit('corpus_imported',null,o.version+' · '+o.passages.length+' passages');
+      renderKnowledge(); updateFooter(); toast('Corpus imported: '+o.passages.length+' passages.');
+    });
+  }
+  else if(a==='reset-corpus'){
+    confirmModal('Reset to demo corpus?','<p>All passages and debates you added or edited will be replaced by the demo content.</p>','Reset',function(){
+      state.corpus={version:'demo-v1',title:'Demo coursebook (educational planning)',exercises:[],debates:JSON.parse(JSON.stringify(DEMO_DEBATES)),passages:JSON.parse(JSON.stringify(DEMO_PASSAGES))};
+      enrichDemoPassages(state.corpus);
+      lsSet(LS.corpus,state.corpus); audit('corpus_reset',null,'demo-v1');
+      renderKnowledge(); updateFooter();
+    });
+  }
+  else if(a==='add-exercise'){ exerciseForm(null); }
+  else if(a==='edit-exercise'){ exerciseForm(getExercise(t.getAttribute('data-id'))); }
+  else if(a==='save-exercise'){ saveExercise(t.getAttribute('data-id')); }
+  else if(a==='delete-exercise'){
+    var xid=t.getAttribute('data-id'); var xdel=getExercise(xid);
+    confirmModal('Delete exercise?','<p><strong>'+esc(xdel?xdel.title:'')+'</strong> will be removed from the coursebook (a new corpus version will be saved).</p>','Delete',function(){
+      state.corpus.exercises=state.corpus.exercises.filter(function(e){return e.id!==xid;});
+      bumpCorpusVersion(); lsSet(LS.corpus,state.corpus); audit('exercise_deleted',null,xdel?xdel.title:xid);
+      renderKnowledge(); updateFooter();
+    });
+  }
+  else if(a==='rename-coursebook'){
+    openModal('<h3>Rename coursebook</h3><label>Title</label><input type="text" id="bk-title" value="'+esc(state.corpus.title)+'">'+
+    '<div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap"><button class="btn btn-primary" data-action="save-booktitle" type="button">Save</button>'+
+    '<button class="btn btn-ghost" data-action="close-modal" type="button">Cancel</button></div>');
+  }
+  else if(a==='save-booktitle'){
+    var nt=(document.getElementById('bk-title').value||'').trim();
+    if(!nt){ toast('Give the coursebook a title.'); return; }
+    state.corpus.title=nt; lsSet(LS.corpus,state.corpus); audit('coursebook_renamed',null,nt);
+    closeModal(); renderKnowledge(); toast('Coursebook renamed.');
+  }
+  else if(a==='save-coursebook'){
+    openModal('<h3>Save as coursebook</h3><p class="muted small">A snapshot of the active exercises, debates, passages and rubric, kept in this browser. Switch back anytime.</p>'+
+    '<label>Title</label><input type="text" id="bk-name" value="'+esc(state.corpus.title)+'" placeholder="e.g. Educational Planning — 2027 edition">'+
+    '<div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap"><button class="btn btn-primary" data-action="confirm-save-book" type="button">Save coursebook</button>'+
+    '<button class="btn btn-ghost" data-action="close-modal" type="button">Cancel</button></div>');
+  }
+  else if(a==='confirm-save-book'){
+    var bt=(document.getElementById('bk-name').value||'').trim();
+    if(!bt){ toast('Give the coursebook a title.'); return; }
+    state.library.books.push({ id:uid('cb'), title:bt, savedAt:nowISO(),
+      corpus:JSON.parse(JSON.stringify(state.corpus)), rubric:JSON.parse(JSON.stringify(state.rubric)) });
+    lsSet(LS.library,state.library); audit('coursebook_saved',null,bt);
+    closeModal(); renderKnowledge(); toast('Coursebook saved: '+bt+'.');
+  }
+  else if(a==='open-coursebook'){
+    var bid=t.getAttribute('data-id');
+    var book=state.library.books.filter(function(b){return b.id===bid;})[0];
+    if(!book) return;
+    confirmModal('Switch coursebook?','<p>The active corpus and rubric will be replaced by <strong>'+esc(book.title)+'</strong>. '+
+    'Anything not saved as a coursebook first will be lost.</p>','Switch',function(){
+      state.corpus=JSON.parse(JSON.stringify(book.corpus));
+      state.rubric=JSON.parse(JSON.stringify(book.rubric));
+      if(!state.corpus.title) state.corpus.title=book.title;
+      if(!Array.isArray(state.corpus.exercises)) state.corpus.exercises=[];
+      lsSet(LS.corpus,state.corpus); lsSet(LS.rubric,state.rubric);
+      audit('coursebook_opened',null,book.title);
+      renderKnowledge(); updateFooter(); toast('Coursebook switched: '+book.title+'.');
+    });
+  }
+  else if(a==='delete-coursebook'){
+    var did2=t.getAttribute('data-id');
+    var b2=state.library.books.filter(function(b){return b.id===did2;})[0];
+    confirmModal('Delete coursebook?','<p><strong>'+esc(b2?b2.title:'')+'</strong> will be removed from the saved list. The active coursebook is not affected.</p>','Delete',function(){
+      state.library.books=state.library.books.filter(function(b){return b.id!==did2;});
+      lsSet(LS.library,state.library); audit('coursebook_deleted',null,b2?b2.title:did2);
+      renderKnowledge();
+    });
+  }
+  else if(a==='export-coursebook'){
+    downloadJSON('dialectica-coursebook.json',{ kind:'dialectica-coursebook', exportedAt:nowISO(), engine:ENGINE_VERSION, schemaVersion:SCHEMA_VERSION,
+      title:state.corpus.title, corpus:state.corpus, rubric:state.rubric });
+  }
+  else if(a==='import-coursebook'){
+    importJSONFile(function(o){
+      if(!o||o.kind!=='dialectica-coursebook'||!o.corpus||!Array.isArray(o.corpus.debates)||!Array.isArray(o.corpus.passages)||!o.rubric||!Array.isArray(o.rubric.criteria)){
+        toast('That file does not look like a coursebook export.'); return;
+      }
+      state.corpus=o.corpus; state.rubric=o.rubric;
+      if(!state.corpus.title) state.corpus.title=o.title||'Imported coursebook';
+      if(!Array.isArray(state.corpus.exercises)) state.corpus.exercises=[];
+      lsSet(LS.corpus,state.corpus); lsSet(LS.rubric,state.rubric);
+      audit('coursebook_imported',null,state.corpus.title+' · '+state.corpus.passages.length+' passages');
+      renderKnowledge(); updateFooter(); toast('Coursebook imported: '+state.corpus.title+'.');
+    });
+  }
+  else if(a==='import-student-export'){
+    importJSONFile(function(o,fname){
+      if(!o||!Array.isArray(o.sessions)||!o.sessions.length){ toast('No sessions in that file — is it a student "Export all data" file?'); return; }
+      var have={};
+      state.sessions.forEach(function(s){ have[s.id]=1; });
+      state.imported.files.forEach(function(f){ (f.sessions||[]).forEach(function(s){ have[s.id]=1; }); });
+      var kept=o.sessions.filter(function(s){ return s&&s.id&&!have[s.id]; });
+      if(!kept.length){ toast('All sessions in that file are already in the pool.'); return; }
+      state.imported.files.push({ id:uid('imp'), label:fname||'student export', importedAt:nowISO(), sessions:kept });
+      lsSet(LS.imported,state.imported);
+      audit('student_data_imported',null,(fname||'file')+': '+kept.length+' sessions');
+      renderSynthesis(); toast('Imported '+kept.length+' session'+(kept.length>1?'s':'')+' from '+(fname||'file')+'.');
+    });
+  }
+  else if(a==='remove-imported'){
+    var fid=t.getAttribute('data-id');
+    var f3=state.imported.files.filter(function(f){return f.id===fid;})[0];
+    confirmModal('Remove imported file?','<p><strong>'+esc(f3?f3.label:'')+'</strong> and its '+(f3?(f3.sessions||[]).length:0)+' sessions will leave the synthesis pool. The file on disk is untouched.</p>','Remove',function(){
+      state.imported.files=state.imported.files.filter(function(f){return f.id!==fid;});
+      lsSet(LS.imported,state.imported); audit('imported_file_removed',null,f3?f3.label:fid);
+      renderSynthesis();
+    });
+  }
+  else if(a==='clear-imported'){
+    confirmModal('Clear all imported data?','<p>Every imported student file leaves the synthesis pool. Files on disk are untouched.</p>','Clear',function(){
+      state.imported.files=[]; lsSet(LS.imported,state.imported); audit('imported_cleared',null,'');
+      renderSynthesis();
+    });
+  }
+  else if(a==='export-synthesis'){
+    downloadJSON('dialectica-synthesis-'+nowISO().slice(0,10)+'.json', computeSynthesis());
+  }
+  else if(a==='view-session'){ viewSession(t.getAttribute('data-id')); }
+  else if(a==='export-aggregate'){
+    var ag=aggregate(); ag.generatedAt=nowISO(); ag.engine=ENGINE_VERSION; ag.rubricVersion=state.rubric.version; ag.corpusVersion=state.corpus.version;
+    ag.sessions=state.sessions;
+    audit('aggregate_exported',null); downloadJSON('dialectica-aggregate.json', ag);
+  }
+  else if(a==='export-audit'){ downloadJSON('dialectica-audit.json', state.audit); }
+  else if(a==='export-all'){
+    downloadJSON('dialectica-all-data.json',{ exportedAt:nowISO(), engine:ENGINE_VERSION, schemaVersion:SCHEMA_VERSION, consent:state.consent,
+      rubric:state.rubric, corpus:state.corpus, sessions:state.sessions, audit:state.audit });
+  }
+  else if(a==='wipe-all'){ wipeModal(); }
+  else if(a==='withdraw-consent'){
+    confirmModal('Withdraw consent?','<p>Withdrawing consent deletes <strong>all</strong> data — drafts, reports, syntheses, the audit log, and this consent record itself. This is the opt-out path: nothing survives it.</p>','Withdraw &amp; delete', wipeEverything);
+  }
+  else if(a==='confirm-ok'){ var fn=pendingConfirm; pendingConfirm=null; closeModal(); if(fn) fn(); }
+  else if(a==='do-wipe'){ wipeEverything(); }
+});
+document.addEventListener('change', function(e){
+  var t=e.target;
+  if(t.name==='thesis-pick'||t.name==='side-pick'){ refreshStep2Preview(); }
+  if(t.id==='consent-check'){ document.getElementById('consent-agree').disabled=!t.checked; }
+  if(t.id==='pf-kind'||t.id==='pf-debate'||t.id==='pf-side'){ /* form selects need no live update */ }
+  if(t.id==='draft-exercise'){ flow.exerciseId=t.value||null; renderExerciseHint(); }
+});
+document.addEventListener('input', function(e){
+  var t=e.target;
+  if(t.id==='draft-text'){ var w=document.getElementById('draft-wc'); if(w) w.textContent=wordCount(t.value); }
+  else if(t.id==='syn-text'){ updateSynLive(); }
+  else if(t.id==='custom-thesis'){ refreshStep2Preview(); }
+  else if(t.id==='wipe-input'){ var b=document.getElementById('do-wipe-btn'); if(b) b.disabled=(t.value.trim()!=='DELETE'); }
+});
+document.getElementById('consent-agree').addEventListener('click', consentAgree);
+document.getElementById('consent-decline').addEventListener('click', consentDecline);
+document.getElementById('mode-student').addEventListener('click', function(){ setMode(false); });
+document.getElementById('mode-instructor').addEventListener('click', function(){ setMode(true); });
+document.getElementById('theme-toggle').addEventListener('click', function(){
+  var next=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';
+  document.documentElement.setAttribute('data-theme',next);
+  try{ localStorage.setItem('dialectica-theme',next); }catch(e){}
+  if(state.instructor) renderDashboard(); /* redraw canvas charts in theme colors */
+});
+document.querySelectorAll('.tabbtn').forEach(function(b){ b.addEventListener('click', function(){ activateTab(b.getAttribute('data-tab')); }); });
+var resizeTimer=null;
+window.addEventListener('resize', function(){
+  clearTimeout(resizeTimer);
+  resizeTimer=setTimeout(function(){ if(currentTab==='dashboard') renderDashboard(); }, 200);
+});
+
+/* ============================== init ============================== */
+loadAll();
+if(!storageOK) document.getElementById('storage-warn').classList.remove('hidden');
+updateModeUI();
+activateTab('home');
+updateFooter();
+if(!state.consent) showConsentOverlay();
+renderFlow();
+</script>
+</body>
+</html>
